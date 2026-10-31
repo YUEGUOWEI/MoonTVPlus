@@ -4,11 +4,15 @@ on:
   schedule:
     # 每天北京时间 00:00 运行
     - cron: '0 16 * * *'
+
   # 允许在 Actions 页面手动触发
   workflow_dispatch:
 
 jobs:
   sync:
+    permissions:
+      contents: write
+      workflows: write
     runs-on: ubuntu-latest
     steps:
       - name: 检出代码
