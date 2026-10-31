@@ -12,7 +12,6 @@ jobs:
   sync:
     permissions:
       contents: write
-      workflows: write
     runs-on: ubuntu-latest
     steps:
       - name: 检出代码
