@@ -2017,6 +2017,17 @@ function PlayPageClient() {
       typeof navigator !== 'undefined' &&
       /OpenHarmony/i.test(navigator.userAgent)
   );
+
+  // iOS WebKit（iPhone/iPad/iPod，或触屏 Mac 的 iPad 桌面模式）没有 MSE，
+  // HLS 只能走系统原生播放，HLS.js 的自定义 loader 够不着播放列表，
+  // 去广告只能靠服务端 /api/proxy-m3u8 先过滤再交给原生播放器。
+  const [isIOSWebKit] = useState(
+    () =>
+      typeof navigator !== 'undefined' &&
+      (/iPad|iPhone|iPod/i.test(navigator.userAgent) ||
+        (/Macintosh/i.test(navigator.userAgent) &&
+          navigator.maxTouchPoints > 1))
+  );
   const [harmonyHlsPlaybackMode, setHarmonyHlsPlaybackMode] =
     useState<HarmonyHlsPlaybackMode>(() => {
       if (
@@ -2033,10 +2044,15 @@ function PlayPageClient() {
         return 'hlsjs';
       }
     });
+  // 原生 HLS 去广告：鸿蒙原生模式（走工具栏开关）与 iOS WebKit（走主去广告开关）
+  // 都把播放地址改写为服务端 /api/proxy-m3u8，让服务端先过滤广告切片再交给
+  // 系统原生播放器。iOS 没有 MSE，HLS.js 的 loader 够不着播放列表，不改这里
+  // 手机端永远去不掉广告。
   const nativeHlsAdBlockEnabled =
-    isHarmonyOS &&
-    harmonyHlsPlaybackMode === 'native' &&
-    externalPlayerAdBlock;
+    (isHarmonyOS &&
+      harmonyHlsPlaybackMode === 'native' &&
+      externalPlayerAdBlock) ||
+    (isIOSWebKit && blockAdEnabled);
 
   // 网盘挂载（openlist / xiaoya / netdisk-*）原生 HLS：Edge/Safari 可原生播放 m3u8，
   // 直连网盘 CDN，无需代理与去广告，播放更快。仅对支持原生 HLS 的浏览器启用。
@@ -8182,7 +8198,8 @@ function PlayPageClient() {
         const exposedVideoUrl =
           isNetdiskNativeHlsActive(currentSourceRef.current)
             ? videoUrl
-            : isHarmonyOS && harmonyHlsPlaybackMode === 'native'
+            : (isHarmonyOS && harmonyHlsPlaybackMode === 'native') ||
+                nativeHlsAdBlockEnabled
               ? buildNativeHlsPlaybackUrl(videoUrl)
               : videoUrl;
         ensureVideoSource(
@@ -8461,7 +8478,13 @@ function PlayPageClient() {
                 return;
               }
 
-              if (isHarmonyOS && harmonyHlsPlaybackMode === 'native') {
+              // 鸿蒙原生模式，或 iOS WebKit 且主去广告开关开着：不走 HLS.js，
+              // 直接把 m3u8 交给系统原生播放器，地址已由 buildNativeHlsPlaybackUrl
+              // 改写为服务端 /api/proxy-m3u8（服务端先过滤广告切片）。
+              if (
+                (isHarmonyOS && harmonyHlsPlaybackMode === 'native') ||
+                (isIOS && blockAdEnabledRef.current)
+              ) {
                 if (video.hls) {
                   video.hls.destroy();
                   delete video.hls;
@@ -11119,7 +11142,8 @@ function PlayPageClient() {
           const exposedVideoUrl =
             isNetdiskNativeHlsActive(currentSourceRef.current)
               ? videoUrl
-              : isHarmonyOS && harmonyHlsPlaybackMode === 'native'
+              : (isHarmonyOS && harmonyHlsPlaybackMode === 'native') ||
+                  nativeHlsAdBlockEnabled
                 ? buildNativeHlsPlaybackUrl(videoUrl)
                 : videoUrl;
           ensureVideoSource(
