@@ -1146,6 +1146,7 @@ export default function MusicClient({ children: _children }: { children?: React.
       void startSongPlayback(currentSong, quality, position);
     } else {
       setIsBuffering(true);
+      audioContextRef.current?.resume();
       playback.setPlaying(true);
     }
     if (isMusicRoomOwner) {
@@ -1832,6 +1833,8 @@ export default function MusicClient({ children: _children }: { children?: React.
     let cancelled = false;
 
     const ensureAnalyser = async () => {
+      // 播放代理关时走跨域直链，WebAudio 链会把跨域音频静音，直接不接链
+      if (!getMusicProxyEnabled()) return;
       try {
         const AudioContextClass = window.AudioContext || (window as typeof window & {
           webkitAudioContext?: typeof AudioContext;

@@ -625,7 +625,9 @@ async function scrapeOneHttp(
       error: 'infoHash 长度错误',
     };
   }
-  const q = Array.from(infoHashRaw)
+  // TS 4.9.5 配 @types/node 24 时 Array.from(Buffer) 被推断为 unknown[]，
+  // 运行时分片恒为数字，显式断言即可。
+  const q = (Array.from(infoHashRaw) as number[])
     .map((b) => `%${b.toString(16).padStart(2, '0')}`)
     .join('');
   const url = scrapeBase.includes('?')
