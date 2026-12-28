@@ -1834,7 +1834,7 @@ export default function MusicClient({ children: _children }: { children?: React.
 
     const ensureAnalyser = async () => {
       // 播放代理关时走跨域直链，WebAudio 链会把跨域音频静音，直接不接链
-      if (!getMusicProxyEnabled()) return;
+      if ((window as any).RUNTIME_CONFIG?.MUSIC_PROXY_ENABLED === false) return;
       try {
         const AudioContextClass = window.AudioContext || (window as typeof window & {
           webkitAudioContext?: typeof AudioContext;
