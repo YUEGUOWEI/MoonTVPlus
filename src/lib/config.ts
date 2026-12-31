@@ -79,7 +79,11 @@ export const API_CONFIG = {
 
 // 在模块加载时根据环境决定配置来源
 let cachedConfig: AdminConfig;
+let cachedConfigLoadedAt = 0;
 let configInitPromise: Promise<AdminConfig> | null = null;
+// 多实例（双线/serverless）下内存缓存不能永不过期：
+// 旧缓存整包回写会冲掉其他实例刚保存的用户组/开关等配置。
+const CONFIG_CACHE_TTL_MS = 30 * 1000;
 
 // 从配置文件文本里读 special_source_apis（兼容驼峰写法）
 function readSpecialSourceApisFromFile(configFile?: string): string[] {
@@ -454,100 +458,84 @@ async function getInitConfig(
   return adminConfig;
 }
 
-export async function getConfig(): Promise<AdminConfig> {
-  // 直接使用内存缓存
-  if (cachedConfig) {
+export async function getConfig(
+  forceRefresh = false
+): Promise<AdminConfig> {
+  // TTL 内直接使用内存缓存；到期回源重读，避免多实例旧缓存长期驻留
+  if (
+    cachedConfig &&
+    !forceRefresh &&
+    Date.now() - cachedConfigLoadedAt < CONFIG_CACHE_TTL_MS
+  ) {
     return cachedConfig;
   }
 
-  // 如果正在初始化，等待初始化完成
+  // 如果正在初始化/刷新，等待其完成
   if (configInitPromise) {
     return configInitPromise;
   }
 
-  // 创建初始化 Promise
   configInitPromise = (async () => {
-    const storageType = process.env.NEXT_PUBLIC_STORAGE_TYPE || 'localstorage';
-
-    // localStorage 模式下直接从环境变量初始化
-    if (storageType === 'localstorage') {
-      console.log('localStorage 模式：从环境变量初始化配置');
-      const adminConfig = await getInitConfig('');
-      cachedConfig = configSelfCheck(adminConfig);
-      configInitPromise = null;
-      return cachedConfig;
-    }
-
-    // 读 db
-    let adminConfig: AdminConfig | null = null;
-    let dbReadFailed = false;
     try {
-      adminConfig = await db.getAdminConfig();
-    } catch (e) {
-      console.error('获取管理员配置失败:', e);
-      dbReadFailed = true;
-    }
+      const storageType = process.env.NEXT_PUBLIC_STORAGE_TYPE || 'localstorage';
 
-    // db 中无配置，执行一次初始化
-    if (!adminConfig) {
-      if (dbReadFailed) {
-        // 数据库读取失败，使用默认配置但不保存，避免覆盖数据库
-        console.warn('数据库读取失败，使用临时默认配置（不会保存到数据库）');
-        adminConfig = await getInitConfig('');
-      } else {
-        // 数据库中确实没有配置，首次初始化并保存
+      // localStorage 模式下直接从环境变量初始化（无持久存储，不回源）
+      if (storageType === 'localstorage') {
+        if (!cachedConfig) {
+          console.log('localStorage 模式：从环境变量初始化配置');
+          cachedConfig = configSelfCheck(await getInitConfig(''));
+          cachedConfigLoadedAt = Date.now();
+        }
+        return cachedConfig;
+      }
+
+      // 读 db：失败必须抛错，绝不能拿默认配置冒充真配置，
+      // 否则后续任何一次保存都会把默认配置整包覆盖进数据库。
+      let adminConfig: AdminConfig | null;
+      try {
+        adminConfig = await db.getAdminConfig();
+      } catch (e) {
+        console.error('获取管理员配置失败:', e);
+        if (cachedConfig) {
+          // 有旧缓存时先用旧缓存顶住，5 秒后再重试回源；保存路径会
+          // 在 db.saveAdminConfig 里再次回源校验，读不到就不保存。
+          cachedConfigLoadedAt = Date.now() - CONFIG_CACHE_TTL_MS + 5000;
+          return cachedConfig;
+        }
+        throw e;
+      }
+
+      // db 中确实无配置（读取成功且为空），执行一次初始化并保存
+      if (!adminConfig) {
         console.log('首次初始化配置');
         adminConfig = await getInitConfig('');
         await db.saveAdminConfig(adminConfig);
       }
-    }
 
-    // 检查是否有旧格式Emby配置需要迁移
-    const needsEmbyMigration =
-      adminConfig.EmbyConfig &&
-      adminConfig.EmbyConfig.ServerURL &&
-      !adminConfig.EmbyConfig.Sources;
+      const needsEmbyMigration =
+        adminConfig.EmbyConfig &&
+        adminConfig.EmbyConfig.ServerURL &&
+        !adminConfig.EmbyConfig.Sources;
 
-    adminConfig = configSelfCheck(adminConfig);
-    cachedConfig = adminConfig;
+      adminConfig = configSelfCheck(adminConfig);
+      cachedConfig = adminConfig;
+      cachedConfigLoadedAt = Date.now();
+      // 以自检后的状态为保存比对基准，避免自检的规范化改动被误判为用户修改
+      db.noteAdminConfigBase(adminConfig);
 
-    // 如果进行了Emby配置迁移，保存到数据库
-    if (!dbReadFailed && needsEmbyMigration) {
-      try {
-        await db.saveAdminConfig(adminConfig);
-        console.log('[Config] Emby配置迁移已保存到数据库');
-      } catch (error) {
-        console.error('[Config] 保存迁移后的配置失败:', error);
-      }
-    }
-
-    // 自动迁移用户（如果配置中有用户且V2存储支持）
-    // 过滤掉站长后检查是否有需要迁移的用户
-    const nonOwnerUsers = adminConfig.UserConfig.Users.filter(
-      (u) => u.username !== process.env.USERNAME
-    );
-    if (!dbReadFailed && nonOwnerUsers.length > 0) {
-      try {
-        // 检查是否支持V2存储
-        const storage = (db as any).storage;
-        if (storage && typeof storage.createUserV2 === 'function') {
-          console.log('检测到配置中有用户，开始自动迁移...');
-          await db.migrateUsersFromConfig(adminConfig);
-          // 迁移完成后，清空配置中的用户列表并保存
-          adminConfig.UserConfig.Users = [];
+      if (needsEmbyMigration) {
+        try {
           await db.saveAdminConfig(adminConfig);
-          cachedConfig = adminConfig;
-          console.log('用户自动迁移完成');
+          console.log('[Config] Emby配置迁移已保存到数据库');
+        } catch (error) {
+          console.error('[Config] 保存迁移后的配置失败:', error);
         }
-      } catch (error) {
-        console.error('自动迁移用户失败:', error);
-        // 不影响主流程，继续执行
       }
-    }
 
-    // 清除初始化 Promise
-    configInitPromise = null;
-    return cachedConfig;
+      return cachedConfig;
+    } finally {
+      configInitPromise = null;
+    }
   })();
 
   return configInitPromise;
@@ -1285,20 +1273,15 @@ export function configSelfCheck(adminConfig: AdminConfig): AdminConfig {
 }
 
 export async function resetConfig() {
-  let originConfig: AdminConfig | null = null;
-  try {
-    originConfig = await db.getAdminConfig();
-  } catch (e) {
-    console.error('获取管理员配置失败:', e);
-  }
-  if (!originConfig) {
-    originConfig = {} as AdminConfig;
-  }
+  // 读取失败直接抛错：拿不到原配置时不能用初始化配置覆盖数据库
+  const originConfig: AdminConfig =
+    (await db.getAdminConfig()) ?? ({} as AdminConfig);
   const adminConfig = await getInitConfig(
     originConfig.ConfigFile,
     originConfig.ConfigSubscribtion
   );
   cachedConfig = adminConfig;
+  cachedConfigLoadedAt = Date.now();
   await db.saveAdminConfig(adminConfig);
 
   return;
@@ -1385,9 +1368,11 @@ export async function getAvailableApiSites(
 
 export async function setCachedConfig(config: AdminConfig) {
   cachedConfig = config;
+  cachedConfigLoadedAt = Date.now();
 }
 
 export async function clearConfigCache() {
   cachedConfig = null as any;
+  cachedConfigLoadedAt = 0;
   configInitPromise = null;
 }

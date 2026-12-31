@@ -3346,7 +3346,7 @@ export class D1Storage implements IStorage {
       return JSON.parse(result.config as string);
     } catch (err) {
       console.error('D1Storage.getAdminConfig error:', err);
-      return null;
+      throw err;
     }
   }
 

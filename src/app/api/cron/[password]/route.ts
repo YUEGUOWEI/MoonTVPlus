@@ -243,7 +243,8 @@ async function cronJob() {
 }
 
 async function refreshAllLiveChannels() {
-  const config = await getConfig();
+  // 保存前强制回源读最新配置，避免拿旧缓存整包回写
+  const config = await getConfig(true);
   const refreshIntervalHours = getLiveRefreshIntervalHours(config.LiveRefreshIntervalHours);
   const lastRefreshTime = getLastGlobalLiveRefreshTime();
   const now = Date.now();
@@ -282,7 +283,7 @@ async function refreshAllLiveChannels() {
 }
 
 async function refreshConfig() {
-  let config = await getConfig();
+  let config = await getConfig(true);
   if (config && config.ConfigSubscribtion && config.ConfigSubscribtion.URL && config.ConfigSubscribtion.AutoUpdate) {
     try {
       const response = await fetchConfigSubscription(

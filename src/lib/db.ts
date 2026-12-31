@@ -884,17 +884,98 @@ export class DbManager {
   }
 
   // ---------- 管理员配置 ----------
+  // AdminConfig 是单键整对象存储，多实例各自持有内存副本。
+  // 保存前回源比对：只把本实例相对其加载基准改过的顶层配置段
+  // 覆盖到数据库最新配置上，其他实例改过的段原样保留，
+  // 避免旧缓存整包回写冲掉用户组/开关等配置。
+  private adminConfigBaseByObject = new WeakMap<object, string>();
+  private lastAdminConfigJson: string | null = null;
+
+  noteAdminConfigBase(config: AdminConfig): void {
+    try {
+      const json = JSON.stringify(config);
+      this.adminConfigBaseByObject.set(config, json);
+      this.lastAdminConfigJson = json;
+    } catch {
+      // 序列化失败时不记录基准，保存走直写路径
+    }
+  }
+
   async getAdminConfig(): Promise<AdminConfig | null> {
     if (typeof (this.storage as any).getAdminConfig === 'function') {
-      return (this.storage as any).getAdminConfig();
+      const config = await (this.storage as any).getAdminConfig();
+      if (config) {
+        this.noteAdminConfigBase(config);
+      }
+      return config;
     }
     return null;
   }
 
-  async saveAdminConfig(config: AdminConfig): Promise<void> {
-    if (typeof (this.storage as any).setAdminConfig === 'function') {
-      await (this.storage as any).setAdminConfig(config);
+  async saveAdminConfig(config: AdminConfig): Promise<AdminConfig> {
+    if (typeof (this.storage as any).setAdminConfig !== 'function') {
+      return config;
     }
+
+    const incomingJson = JSON.stringify(config);
+    const baseJson =
+      this.adminConfigBaseByObject.get(config) ?? this.lastAdminConfigJson;
+
+    // 相对加载基准没有任何改动：不保存，避免无意义整包回写
+    if (baseJson !== null && baseJson === incomingJson) {
+      return config;
+    }
+
+    let toSave: AdminConfig = config;
+    if (baseJson !== null) {
+      // 回源读最新配置；读失败直接抛错、放弃保存，绝不盲写覆盖
+      const fresh: AdminConfig | null = await (
+        this.storage as any
+      ).getAdminConfig();
+      if (fresh) {
+        const freshJson = JSON.stringify(fresh);
+        if (freshJson === incomingJson) {
+          this.noteAdminConfigBase(config);
+          return config;
+        }
+        if (freshJson !== baseJson) {
+          // 数据库已被其他实例改过：以最新配置为底，
+          // 只覆盖本实例改过的顶层段（含删除的段）
+          const base = JSON.parse(baseJson) as Record<string, unknown>;
+          const incoming = config as unknown as Record<string, unknown>;
+          const merged: Record<string, unknown> = {
+            ...(fresh as unknown as Record<string, unknown>),
+          };
+          const keys = new Set([
+            ...Object.keys(base),
+            ...Object.keys(incoming),
+          ]);
+          keys.forEach((key) => {
+            if (JSON.stringify(incoming[key]) !== JSON.stringify(base[key])) {
+              if (key in incoming) {
+                merged[key] = incoming[key];
+              } else {
+                delete merged[key];
+              }
+            }
+          });
+          toSave = merged as unknown as AdminConfig;
+        }
+      }
+    }
+
+    await (this.storage as any).setAdminConfig(toSave);
+    if (toSave !== config) {
+      // 把合并结果同步回调用方持有的对象，避免其缓存继续缺段
+      Object.keys(config).forEach((key) => {
+        if (!(key in (toSave as unknown as Record<string, unknown>))) {
+          delete (config as unknown as Record<string, unknown>)[key];
+        }
+      });
+      Object.assign(config, toSave);
+    }
+    this.noteAdminConfigBase(config);
+    return config;
   }
 
   // ---------- 本地设置云同步 ----------
