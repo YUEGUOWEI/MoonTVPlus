@@ -328,7 +328,7 @@ async function handleNewMode(
   });
 }
 
-export async function POST(request: NextRequest) {
+async function handlePost(request: NextRequest) {
   try {
     // 1. 验证用户登录
     const authInfo = getAuthInfoFromCookie(request);
@@ -463,5 +463,35 @@ export async function POST(request: NextRequest) {
       },
       { status: 500 }
     );
+  }
+}
+
+export async function POST(request: NextRequest) {
+  const bodyText = await request.clone().text().catch(() => '');
+  try {
+    const res = await handlePost(request);
+    // EdgeOne 出站 fetch 失败时回退到 moontvplus 线同接口
+    if (res.status >= 500 && !request.headers.get('x-ai-fallback')) {
+      const text = await res.clone().text().catch(() => '');
+      if (text.includes('fetch failed')) throw new Error('fetch failed');
+    }
+    return res;
+  } catch (e) {
+    if (!request.headers.get('x-ai-fallback') && String((e as Error)?.message || e).includes('fetch failed')) {
+      const resp = await fetch('https://moontvplus.ygwwyzz666.eu.org/api/ai/chat', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          cookie: request.headers.get('cookie') || '',
+          'x-ai-fallback': '1',
+        },
+        body: bodyText,
+      });
+      return new NextResponse(resp.body, {
+        status: resp.status,
+        headers: { 'Content-Type': resp.headers.get('content-type') || 'text/event-stream' },
+      });
+    }
+    throw e;
   }
 }
